@@ -185,3 +185,27 @@ local/
 core/memory/__pycache__/
 install/vendors/
 
+# 历史发布产物（区别于 release/ 单数）
+releases/
+
+# 数据库导出快照（含运行时配置，不入版本库）
+install/database_export_config_*.json
+backup/
+
+
+# AI temp files
+.understand-anything/
+.ua/
+.serena
+
+# temp file
+.uv-cache*
+.uv-python/
+.streamlit/
+.installers/
+.vscode
+tmp_install
+.local
+.workbuddy
+.env.backup
+.install-test
