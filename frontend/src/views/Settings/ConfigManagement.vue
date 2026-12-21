@@ -1713,7 +1713,6 @@ const toggleProviderStatus = async (providerRow: LLMConfigGroup) => {
 // 测试厂家API
 const testProviderAPI = async (provider: LLMProvider) => {
   try {
-    console.log('🔍 测试厂家API:', provider)
     console.log('📋 厂家ID:', provider.id)
     console.log('📋 厂家名称:', provider.display_name)
 
@@ -1725,7 +1724,7 @@ const testProviderAPI = async (provider: LLMProvider) => {
     if (result.success) {
       ElMessage.success(`${provider.display_name} API测试成功`)
     } else {
-      ElMessage.error(`${provider.display_name} API测试失败: ${result.message}`)
+      ElMessage.error(result.message || `${provider.display_name} API测试失败`)
     }
   } catch (error) {
     console.error('API测试失败:', error)
@@ -1827,7 +1826,6 @@ const handleLLMConfigSuccess = () => {
 // 测试LLM配置
 const testLLMConfig = async (config: LLMConfig) => {
   try {
-    console.log('🧪 测试LLM配置:', config)
     console.log('📋 厂家:', config.provider)
     console.log('📋 模型名称:', config.model_name)
     console.log('📋 显示名称:', config.model_display_name)

@@ -8,6 +8,7 @@ import re
 import time
 from collections import defaultdict
 from typing import Any
+from urllib.parse import urlsplit
 
 from bson import ObjectId
 
@@ -29,10 +30,36 @@ from app.models.config import (
 from app.utils.timezone import now_tz
 from tradingagents.llm_clients.provider_keys import (
     canonical_aliases,
+    default_backend_url,
     normalize_provider_key,
 )
 
 logger = logging.getLogger(__name__)
+
+
+# 仅为内置厂家提供默认地址，避免把自定义厂家的密钥发往其他服务。
+_TEST_BASE_URLS = {
+    name: default_backend_url(name)
+    for name in ("deepseek", "openai", "openrouter", "anthropic", "qianfan")
+}
+_TEST_BASE_URLS["dashscope"] = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+_TEST_BASE_URLS["qwen"] = _TEST_BASE_URLS["dashscope"]
+
+
+def _llm_test_url(base_url: str, endpoint: str = "chat/completions") -> str:
+    """只补全缺少的路径，保留代理前缀、已有版本号和查询参数。"""
+    parts = urlsplit(base_url.strip())
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("无效的 API 基础地址")
+    path = parts.path.rstrip("/")
+    if not path.endswith(f"/{endpoint}"):
+        if path.endswith(("/chat/completions", "/messages", "/responses")):
+            raise ValueError("API 地址与测试协议不匹配")
+        deepseek_root = not path and parts.hostname == "api.deepseek.com"
+        if not deepseek_root and not re.search(r"/v\d+$", path):
+            path += "/v1"
+        path += f"/{endpoint}"
+    return parts._replace(path=path, fragment="").geturl()
 
 
 class ConfigService:
@@ -1025,7 +1052,6 @@ class ConfigService:
             provider_str = self._provider_to_string(llm_config.provider)
 
             logger.info(f"🧪 测试大模型配置: {provider_str} - {llm_config.model_name}")
-            logger.info(f"📍 API基础URL (模型配置): {llm_config.api_base}")
 
             # 获取厂家配置（用于获取 API Key 和 default_base_url）
             db = await self._get_db()
@@ -1033,19 +1059,18 @@ class ConfigService:
             provider_data = await providers_collection.find_one({"name": provider_str})
 
             # 1. 确定 API 基础 URL
-            api_base = llm_config.api_base
+            api_base = (
+                (llm_config.api_base or "").strip()
+                or ((provider_data or {}).get("default_base_url") or "").strip()
+                or _TEST_BASE_URLS.get(provider_str)
+            )
             if not api_base:
-                # 如果模型配置没有 api_base，从厂家配置获取 default_base_url
-                if provider_data and provider_data.get("default_base_url"):
-                    api_base = provider_data["default_base_url"]
-                    logger.info(f"✅ 从厂家配置获取 API 基础 URL: {api_base}")
-                else:
-                    return {
-                        "success": False,
-                        "message": "模型配置和厂家配置都未设置 API 基础 URL",
-                        "response_time": time.time() - start_time,
-                        "details": None,
-                    }
+                return {
+                    "success": False,
+                    "message": "模型配置和厂家配置都未设置 API 基础 URL",
+                    "response_time": time.time() - start_time,
+                    "details": None,
+                }
 
             # 2. 验证 API Key
             api_key = None
@@ -1082,46 +1107,34 @@ class ConfigService:
                 )
                 result["response_time"] = time.time() - start_time
                 return result
-            elif provider_str == "deepseek":
-                # DeepSeek 使用专门的测试方法
-                logger.info("🔍 使用 DeepSeek 专用测试方法")
-                result = self._test_deepseek_api(
-                    api_key,
-                    f"{provider_str} {llm_config.model_name}",
-                    llm_config.model_name,
-                )
-                result["response_time"] = time.time() - start_time
-                return result
+            # 单模型测试默认使用 Chat Completions，保留显式指定的原生协议。
+            parts = urlsplit(api_base)
+            path = parts.path.rstrip("/")
+            tester = None
+            if provider_str == "deepseek":
+                tester = self._test_deepseek_api
             elif provider_str == "dashscope":
-                # DashScope 使用专门的测试方法
-                logger.info("🔍 使用 DashScope 专用测试方法")
-                result = self._test_dashscope_api(
+                tester = self._test_dashscope_api
+            elif provider_str == "openai" and path.endswith("/responses"):
+                tester = self._test_openai_api
+            elif provider_str == "anthropic" and (
+                path.endswith("/messages")
+                or (parts.hostname == "api.anthropic.com" and not path.endswith("/chat/completions"))
+            ):
+                tester = self._test_anthropic_api
+
+            if tester:
+                result = await asyncio.to_thread(
+                    tester,
                     api_key,
                     f"{provider_str} {llm_config.model_name}",
                     llm_config.model_name,
+                    base_url=api_base,
                 )
                 result["response_time"] = time.time() - start_time
                 return result
             else:
-                # 其他厂家使用 OpenAI 兼容的测试方法
-                logger.info("🔍 使用 OpenAI 兼容测试方法")
-
-                # 构建测试请求
-                api_base_normalized = api_base.rstrip("/")
-
-                # 🔧 智能版本号处理：只有在没有版本号的情况下才添加 /v1
-                # 避免对已有版本号的URL（如智谱AI的 /v4）重复添加 /v1
-                import re
-
-                if not re.search(r"/v\d+$", api_base_normalized):
-                    # URL末尾没有版本号，添加 /v1（OpenAI标准）
-                    api_base_normalized = api_base_normalized + "/v1"
-                    logger.info(f"   添加 /v1 版本号: {api_base_normalized}")
-                else:
-                    # URL已包含版本号（如 /v4），不添加
-                    logger.info(f"   检测到已有版本号，保持原样: {api_base_normalized}")
-
-                url = f"{api_base_normalized}/chat/completions"
+                url = _llm_test_url(api_base)
 
                 headers = {
                     "Content-Type": "application/json",
@@ -1140,7 +1153,7 @@ class ConfigService:
                     "temperature": 0.1,
                 }
 
-                logger.info(f"🌐 发送测试请求到: {url}")
+                logger.info("🌐 发送测试请求到: %s", parts.hostname)
                 logger.info(f"📦 使用模型: {llm_config.model_name}")
                 logger.info(f"📦 请求数据: {data}")
 
@@ -3654,101 +3667,51 @@ class ConfigService:
             else:
                 print(f"✅ 使用数据库配置的 {display_name} API密钥")
 
-            # 根据厂家类型调用相应的测试函数
-            test_result = await self._test_provider_connection(
-                provider_name, api_key, display_name
-            )
-
-            return test_result
+            # 地址、密钥和测试模型必须来自同一条厂家记录。
+            return await self._test_provider_connection(provider_data, api_key)
 
         except Exception as e:
             print(f"测试厂家API失败: {e}")
             return {"success": False, "message": f"测试失败: {e!s}"}
 
-    async def _test_provider_connection(
-        self, provider_name: str, api_key: str, display_name: str
-    ) -> dict:
+    async def _test_provider_connection(self, provider_data: dict, api_key: str) -> dict:
         """测试具体厂家的连接"""
-        import asyncio
-
+        provider_name = provider_data["name"]
+        display_name = provider_data.get("display_name", provider_name)
+        base_url = (provider_data.get("default_base_url") or "").strip()
+        test_model = provider_data.get("test_model")
         try:
-            db = await self._get_db()
-            providers_collection = db.llm_providers
-            provider_data = await providers_collection.find_one({"name": provider_name})
-            base_url = provider_data.get("default_base_url") if provider_data else None
-            test_model = provider_data.get("test_model") if provider_data else None
+            if provider_name == "google":
+                return await asyncio.to_thread(
+                    self._test_google_api, api_key, display_name, base_url, test_model
+                )
 
-            # 聚合渠道（使用 OpenAI 兼容 API）
-            if provider_name in [
-                "302ai",
-                "aihubmix",
-                "volcengine",
-                "volcengine_coding",
-                "oneapi",
-                "newapi",
-                "custom_aggregator",
-            ]:
-                return await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    self._test_openai_compatible_api,
-                    api_key,
-                    display_name,
-                    base_url,
-                    provider_name,
-                    test_model,
+            testers = {
+                "deepseek": self._test_deepseek_api,
+                "dashscope": self._test_dashscope_api,
+                "qwen": self._test_dashscope_api,
+                "openrouter": self._test_openrouter_api,
+                "openai": self._test_openai_api,
+                "anthropic": self._test_anthropic_api,
+                "qianfan": self._test_qianfan_api,
+            }
+            tester = testers.get(provider_name)
+            # 明确指定兼容接口时，请求体也必须使用 Chat Completions 格式。
+            path = urlsplit(base_url).path.rstrip("/")
+            if provider_name in {"openai", "anthropic"} and path.endswith("/chat/completions"):
+                tester = None
+            if tester:
+                return await asyncio.to_thread(
+                    tester, api_key, display_name, test_model, base_url=base_url
                 )
-            elif provider_name == "google":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    self._test_google_api,
-                    api_key,
-                    display_name,
-                    base_url,
-                    test_model,
-                )
-            elif provider_name == "deepseek":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_deepseek_api, api_key, display_name, test_model
-                )
-            elif provider_name == "dashscope":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_dashscope_api, api_key, display_name, test_model
-                )
-            elif provider_name == "openrouter":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_openrouter_api, api_key, display_name
-                )
-            elif provider_name == "openai":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_openai_api, api_key, display_name, test_model
-                )
-            elif provider_name == "anthropic":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_anthropic_api, api_key, display_name
-                )
-            elif provider_name == "qianfan":
-                return await asyncio.get_event_loop().run_in_executor(
-                    None, self._test_qianfan_api, api_key, display_name
-                )
-            else:
-                # 🔧 对于未知的自定义厂家，使用 OpenAI 兼容 API 测试
-                logger.info(f"🔍 使用 OpenAI 兼容 API 测试自定义厂家: {provider_name}")
-
-                if not base_url:
-                    return {
-                        "success": False,
-                        "message": f"自定义厂家 {display_name} 未配置 API 基础 URL",
-                    }
-
-                return await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    self._test_openai_compatible_api,
-                    api_key,
-                    display_name,
-                    base_url,
-                    provider_name,
-                    test_model,
-                )
+            return await asyncio.to_thread(
+                self._test_openai_compatible_api,
+                api_key,
+                display_name,
+                base_url,
+                provider_name,
+                test_model,
+            )
         except Exception as e:
             return {"success": False, "message": f"{display_name} 连接测试失败: {e!s}"}
 
@@ -3942,7 +3905,12 @@ class ConfigService:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
     def _test_deepseek_api(
-        self, api_key: str, display_name: str, model_name: str = None
+        self,
+        api_key: str,
+        display_name: str,
+        model_name: str | None = None,
+        *,
+        base_url: str | None = None,
     ) -> dict:
         """测试DeepSeek API"""
         try:
@@ -3955,7 +3923,7 @@ class ConfigService:
 
             logger.info(f"🔍 [DeepSeek 测试] 使用模型: {model_name}")
 
-            url = "https://api.deepseek.com/chat/completions"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["deepseek"])
 
             headers = {
                 "Content-Type": "application/json",
@@ -4002,7 +3970,12 @@ class ConfigService:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
     def _test_dashscope_api(
-        self, api_key: str, display_name: str, model_name: str = None
+        self,
+        api_key: str,
+        display_name: str,
+        model_name: str | None = None,
+        *,
+        base_url: str | None = None,
     ) -> dict:
         """测试阿里云百炼API"""
         try:
@@ -4016,7 +3989,7 @@ class ConfigService:
             logger.info(f"🔍 [DashScope 测试] 使用模型: {model_name}")
 
             # 使用阿里云百炼的OpenAI兼容接口
-            url = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["dashscope"])
 
             headers = {
                 "Content-Type": "application/json",
@@ -4062,12 +4035,19 @@ class ConfigService:
         except Exception as e:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
-    def _test_openrouter_api(self, api_key: str, display_name: str) -> dict:
+    def _test_openrouter_api(
+        self,
+        api_key: str,
+        display_name: str,
+        test_model: str | None = None,
+        *,
+        base_url: str | None = None,
+    ) -> dict:
         """测试OpenRouter API"""
         try:
             import requests
 
-            url = "https://openrouter.ai/api/v1/chat/completions"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["openrouter"])
 
             headers = {
                 "Content-Type": "application/json",
@@ -4077,7 +4057,7 @@ class ConfigService:
             }
 
             data = {
-                "model": "meta-llama/llama-3.2-3b-instruct:free",  # 使用免费模型
+                "model": test_model or "meta-llama/llama-3.2-3b-instruct:free",
                 "messages": [
                     {"role": "user", "content": "你好，请简单介绍一下你自己。"}
                 ],
@@ -4116,7 +4096,12 @@ class ConfigService:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
     def _test_openai_api(
-        self, api_key: str, display_name: str, test_model: str = None
+        self,
+        api_key: str,
+        display_name: str,
+        test_model: str | None = None,
+        *,
+        base_url: str | None = None,
     ) -> dict:
         """测试OpenAI API"""
         try:
@@ -4130,7 +4115,7 @@ class ConfigService:
             else:
                 logger.info(f"🔍 [OpenAI 测试] 使用配置的测试模型: {test_model}")
 
-            url = "https://newapi.1234bot.com/v1/responses"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["openai"], "responses")
 
             headers = {
                 "Content-Type": "application/json",
@@ -4226,12 +4211,19 @@ class ConfigService:
         except Exception as e:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
-    def _test_anthropic_api(self, api_key: str, display_name: str) -> dict:
+    def _test_anthropic_api(
+        self,
+        api_key: str,
+        display_name: str,
+        test_model: str | None = None,
+        *,
+        base_url: str | None = None,
+    ) -> dict:
         """测试Anthropic API"""
         try:
             import requests
 
-            url = "https://api.anthropic.com/v1/messages"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["anthropic"], "messages")
 
             headers = {
                 "Content-Type": "application/json",
@@ -4240,7 +4232,7 @@ class ConfigService:
             }
 
             data = {
-                "model": "claude-3-haiku-20240307",
+                "model": test_model or "claude-3-haiku-20240307",
                 "max_tokens": 50,
                 "messages": [
                     {"role": "user", "content": "你好，请简单介绍一下你自己。"}
@@ -4277,13 +4269,20 @@ class ConfigService:
         except Exception as e:
             return {"success": False, "message": f"{display_name} API测试异常: {e!s}"}
 
-    def _test_qianfan_api(self, api_key: str, display_name: str) -> dict:
+    def _test_qianfan_api(
+        self,
+        api_key: str,
+        display_name: str,
+        test_model: str | None = None,
+        *,
+        base_url: str | None = None,
+    ) -> dict:
         """测试百度千帆API"""
         try:
             import requests
 
             # 千帆新一代API使用OpenAI兼容接口
-            url = "https://qianfan.baidubce.com/v2/chat/completions"
+            url = _llm_test_url(base_url or _TEST_BASE_URLS["qianfan"])
 
             headers = {
                 "Content-Type": "application/json",
@@ -4291,7 +4290,7 @@ class ConfigService:
             }
 
             data = {
-                "model": "ernie-3.5-8k",
+                "model": test_model or "ernie-3.5-8k",
                 "messages": [
                     {"role": "user", "content": "你好，请简单介绍一下你自己。"}
                 ],
@@ -5168,24 +5167,7 @@ class ConfigService:
                     "message": f"{display_name} 未配置 API 基础地址 (default_base_url)",
                 }
 
-            # 🔧 智能版本号处理：只有在没有版本号的情况下才添加 /v1
-            # 避免对已有版本号的URL（如智谱AI的 /v4）重复添加 /v1
-            import re
-
-            logger.info(f"   [测试API] 原始 base_url: {base_url}")
-            base_url = base_url.rstrip("/")
-            logger.info(f"   [测试API] 去除斜杠后: {base_url}")
-
-            if not re.search(r"/v\d+$", base_url):
-                # URL末尾没有版本号，添加 /v1（OpenAI标准）
-                base_url = base_url + "/v1"
-                logger.info(f"   [测试API] 添加 /v1 版本号: {base_url}")
-            else:
-                # URL已包含版本号（如 /v4），不添加
-                logger.info(f"   [测试API] 检测到已有版本号，保持原样: {base_url}")
-
-            url = f"{base_url}/chat/completions"
-            logger.info(f"   [测试API] 最终请求URL: {url}")
+            url = _llm_test_url(base_url)
 
             headers = {
                 "Content-Type": "application/json",
@@ -5220,9 +5202,6 @@ class ConfigService:
             }
             logger.info(
                 f"🔍 [测试API] 完整请求体: model={test_model}, max_tokens=200, temperature=0.1"
-            )
-            logger.info(
-                f"🔍 [测试API] 请求 Headers: Content-Type={headers.get('Content-Type')}, Auth=Bearer...{api_key[-8:] if api_key and len(api_key) > 8 else 'EMPTY'}"
             )
 
             response = requests.post(url, json=data, headers=headers, timeout=15)
